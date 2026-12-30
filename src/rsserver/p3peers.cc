@@ -460,7 +460,11 @@ bool p3Peers::getPeerDetails(const RsPeerId& id, RsPeerDetails &d)
 	{
 		if (pcs.currentConnAddrAttempt.type & RS_NET_CONN_TCP_ALL) {
 			d.connectState = RS_PEER_CONNECTSTATE_TRYING_TCP;
-			d.connectStateString = sockaddr_storage_tostring(pcs.currentConnAddrAttempt.addr);
+			// addr is only the proxy for hidden peers, and not even used with SAM
+			if (pcs.currentConnAddrAttempt.domain_addr.empty())
+				d.connectStateString = sockaddr_storage_tostring(pcs.currentConnAddrAttempt.addr);
+			else
+				d.connectStateString = pcs.currentConnAddrAttempt.domain_addr;
 		} else if (pcs.currentConnAddrAttempt.type & RS_NET_CONN_UDP_ALL) {
 			d.connectState = RS_PEER_CONNECTSTATE_TRYING_UDP;
 			d.connectStateString = sockaddr_storage_tostring(pcs.currentConnAddrAttempt.addr);
