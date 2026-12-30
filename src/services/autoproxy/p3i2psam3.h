@@ -77,6 +77,7 @@ protected:
 	bool loadList(std::list<RsItem *> &load);
 
 private:
+	std::string routerAddress() const;
 	bool startSession();
 	bool startForwarding();
 	void stopSession();

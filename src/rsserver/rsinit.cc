@@ -1917,6 +1917,7 @@ int RsServer::StartupRetroShare()
 
 			// add i2p proxy
 			sockaddr_storage i2pInstance;
+			mPeerMgr->getProxyServerAddress(RS_HIDDEN_TYPE_I2P, i2pInstance); // keep the port
 			sockaddr_storage_ipv4_aton(i2pInstance, rsInitConfig->hiddenNodeAddress.c_str());
 			mPeerMgr->setProxyServerAddress(RS_HIDDEN_TYPE_I2P, i2pInstance);
 

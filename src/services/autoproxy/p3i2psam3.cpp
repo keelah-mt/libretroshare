@@ -36,7 +36,8 @@ static void inline doSleep(std::chrono::duration<long, std::ratio<1,1000>> timeT
 }
 
 p3I2pSam3::p3I2pSam3(p3PeerMgr *peerMgr) :
-    mConfigLoaded(false), mPeerMgr(peerMgr), mPending(), mLock("p3i2p-sam3")
+    mConfigLoaded(false), mPeerMgr(peerMgr), mPending(),
+    mState(samStatus::samState::offline), mLock("p3i2p-sam3")
 #ifdef RS_USE_I2P_SAM3_LIBSAM3
   , mLockSam3Access("p3i2p-sam3-access")
 #endif
@@ -49,6 +50,15 @@ p3I2pSam3::p3I2pSam3(p3PeerMgr *peerMgr) :
 	mSetting.session = nullptr;
 
 	libsam3_debug = 0;
+}
+
+std::string p3I2pSam3::routerAddress() const
+{
+	// the SAM bridge runs on the I2P router, which is not necessarily this machine
+	sockaddr_storage addr;
+	sockaddr_storage_clear(addr);
+	mPeerMgr->getProxyServerAddress(RS_HIDDEN_TYPE_I2P, addr);
+	return sockaddr_storage_iptostring(addr);
 }
 
 bool p3I2pSam3::isEnabled()
@@ -174,7 +184,10 @@ void p3I2pSam3::processTaskSync(taskTicket *ticket)
 		// set settings
 	    {
 		    RS_STACK_MUTEX(mLock);
+			// the session is owned by this class, the caller's copy can be outdated
+			samSession *session = mSetting.session;
 			mSetting = *static_cast<struct samSettings *>(ticket->data);
+			mSetting.session = session;
 			updateSettings_locked();
 	    }
 
@@ -493,6 +506,7 @@ bool p3I2pSam3::startSession()
 	// keep trailing space for easier extending when necessary
 
 	int ret;
+	const std::string router = routerAddress();
 
 	if (mSetting.session) {
 		stopSession();
@@ -508,10 +522,10 @@ bool p3I2pSam3::startSession()
 
 		if(!mSetting.address.privateKey.empty()) {
 			RS_DBG3("with destination");
-			ret = sam3CreateSession(session, SAM3_HOST_DEFAULT, SAM3_PORT_DEFAULT, mSetting.address.privateKey.c_str(), Sam3SessionType::SAM3_SESSION_STREAM, Sam3SigType::EdDSA_SHA512_Ed25519, paramsStr.c_str());
+			ret = sam3CreateSession(session, router.c_str(), SAM3_PORT_DEFAULT, mSetting.address.privateKey.c_str(), Sam3SessionType::SAM3_SESSION_STREAM, Sam3SigType::EdDSA_SHA512_Ed25519, paramsStr.c_str());
 		} else {
 			RS_DBG("without destination");
-			ret = sam3CreateSession(session, SAM3_HOST_DEFAULT, SAM3_PORT_DEFAULT, SAM3_DESTINATION_TRANSIENT, Sam3SessionType::SAM3_SESSION_STREAM, Sam3SigType::EdDSA_SHA512_Ed25519, paramsStr.c_str());
+			ret = sam3CreateSession(session, router.c_str(), SAM3_PORT_DEFAULT, SAM3_DESTINATION_TRANSIENT, Sam3SessionType::SAM3_SESSION_STREAM, Sam3SigType::EdDSA_SHA512_Ed25519, paramsStr.c_str());
 		}
 	}
 
@@ -623,7 +637,7 @@ bool p3I2pSam3::generateKey(std::string &pub, std::string &priv)
 	// The session is only usef for transporting the data
 	Sam3Session ss;
 
-	if (0 > sam3GenerateKeys(&ss, SAM3_HOST_DEFAULT, SAM3_PORT_DEFAULT, Sam3SigType::EdDSA_SHA512_Ed25519)) {
+	if (0 > sam3GenerateKeys(&ss, routerAddress().c_str(), SAM3_PORT_DEFAULT, Sam3SigType::EdDSA_SHA512_Ed25519)) {
 		RS_DBG("got error: ", ss.error);
 		return false;
 	}
@@ -655,13 +669,14 @@ void p3I2pSam3::lookupKey(taskTicket *ticket)
 		return;
 	}
 
-	RsThread::async([ticket]()
+	const std::string router = routerAddress();
+	RsThread::async([ticket, router]()
 	{
 		auto addr = static_cast<i2p::address*>(ticket->data);
 
 		// The session is only usef for transporting the data
 		Sam3Session ss;
-		int ret = sam3NameLookup(&ss, SAM3_HOST_DEFAULT, SAM3_PORT_DEFAULT, addr->base32.c_str());
+		int ret = sam3NameLookup(&ss, router.c_str(), SAM3_PORT_DEFAULT, addr->base32.c_str());
 		if (ret < 0) {
 			// get error
 			RS_DBG("key:       ", addr->base32);
