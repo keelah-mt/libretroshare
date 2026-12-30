@@ -68,7 +68,7 @@ int pqissli2psam3::Initiate_Connection()
 
 		if (!mI2pAddrLong.empty()) {
 			// skip lookup, it is highly unlikely/impossible for a public key to change (isn't it?)
-			mState = pqisslSam3State::WAIT_LOOKUP;
+			mState = pqisslSam3State::DO_CONNECT;
 			break;
 		}
 
@@ -148,6 +148,7 @@ void pqissli2psam3::taskFinished(taskTicket *&ticket)
 			mI2pAddrLong = addr->publicKey;
 			mState = pqisslSam3State::DO_CONNECT;
 		} else {
+			mState = pqisslSam3State::NONE; // start over with the next attempt
 			waiting = WAITING_FAIL_INTERFACE;
 		}
 
@@ -165,6 +166,7 @@ void pqissli2psam3::taskFinished(taskTicket *&ticket)
 			mConn = wrapper->connection;
 			mState = pqisslSam3State::DONE;
 		} else {
+			mState = pqisslSam3State::NONE; // start over with the next attempt
 			waiting = WAITING_FAIL_INTERFACE;
 		}
 
