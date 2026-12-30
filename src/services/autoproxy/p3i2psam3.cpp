@@ -3,7 +3,12 @@
 #include <libsam3.h>
 
 #include "pqi/p3peermgr.h"
+#include "pqi/pqinetwork.h"
 #include "rsitems/rsconfigitems.h"
+
+#ifndef SHUT_RDWR // Windows
+#define SHUT_RDWR SD_BOTH
+#endif
 
 
 static const std::string kConfigKeySAM3Enable  = "SAM3_ENABLE";
@@ -33,6 +38,113 @@ RS_SET_CONTEXT_DEBUG_LEVEL(2)
 
 static void inline doSleep(std::chrono::duration<long, std::ratio<1,1000>> timeToSleepMS) {
 	std::this_thread::sleep_for(timeToSleepMS);
+}
+
+/*
+ * Incoming connections when the I2P router runs on another machine.
+ *
+ * STREAM FORWARD makes the router connect to us, which cannot work when we
+ * listen on loopback or are behind a NAT. With STREAM ACCEPT we connect to the
+ * router instead, and hand each accepted stream over to our own listener.
+ */
+struct samAcceptor {
+	samAcceptor() : mtx("p3i2p-sam3-acceptor"), fd(-1), stopped(false) {}
+
+	RsMutex mtx;
+	int fd; // socket waiting for the next incoming stream
+	bool stopped;
+};
+
+// Reads up to and including the newline, never further: stream data can follow.
+static bool readLine(int fd, std::string &line)
+{
+	char c;
+	line.clear();
+	while (line.size() < 8192) {
+		if (sam3tcpReceive(fd, &c, 1) != 1)
+			return false;
+		if (c == '\n')
+			return true;
+		line += c;
+	}
+	return false;
+}
+
+static bool samCommand(int fd, const std::string &cmd)
+{
+	std::string reply;
+	return sam3tcpSend(fd, cmd.c_str(), cmd.size()) == 0 && readLine(fd, reply)
+	        && reply.find("RESULT=OK") != std::string::npos;
+}
+
+static void pump(int from, int to)
+{
+	char buf[16 * 1024];
+	ssize_t n;
+	while ((n = sam3tcpReceiveEx(from, buf, sizeof(buf), 1)) > 0)
+		if (sam3tcpSend(to, buf, n) != 0)
+			break;
+
+	// wakes up the other direction, too
+	shutdown(from, SHUT_RDWR);
+	shutdown(to, SHUT_RDWR);
+}
+
+static void relay(int a, int b)
+{
+	std::thread t(pump, a, b);
+	pump(b, a);
+	t.join();
+	unix_close(a);
+	unix_close(b);
+}
+
+static void acceptLoop(std::shared_ptr<samAcceptor> acceptor, uint32_t ip, int port, std::string id, uint16_t localPort)
+{
+	while (true) {
+		int fd = sam3tcpConnectIP(ip, port);
+		{
+			RsStackMutex stack(acceptor->mtx);
+			if (acceptor->stopped) {
+				if (fd >= 0)
+					unix_close(fd);
+				return;
+			}
+			acceptor->fd = fd;
+		}
+
+		// after the status, the router sends the peer's destination once a peer connects
+		std::string peer;
+		const bool ok = fd >= 0
+		        && samCommand(fd, "HELLO VERSION MIN=3.0 MAX=3.1\n")
+		        && samCommand(fd, "STREAM ACCEPT ID=" + id + " SILENT=false\n")
+		        && readLine(fd, peer) && peer.compare(0, 7, "STREAM ") != 0;
+		{
+			RsStackMutex stack(acceptor->mtx);
+			acceptor->fd = -1;
+			if (acceptor->stopped) {
+				if (fd >= 0)
+					unix_close(fd);
+				return;
+			}
+		}
+
+		if (!ok) {
+			RS_WARN("cannot accept incoming connections, retrying");
+			if (fd >= 0)
+				unix_close(fd);
+			doSleep(std::chrono::seconds(5));
+			continue;
+		}
+
+		const int local = sam3tcpConnect("127.0.0.1", localPort, nullptr);
+		if (local < 0) {
+			RS_WARN("cannot connect to our own listener on port ", localPort);
+			unix_close(fd);
+			continue;
+		}
+		RsThread::async([fd, local]() { relay(fd, local); });
+	}
 }
 
 p3I2pSam3::p3I2pSam3(p3PeerMgr *peerMgr) :
@@ -509,6 +621,7 @@ bool p3I2pSam3::startSession()
 	const std::string router = routerAddress();
 
 	if (mSetting.session) {
+		stopForwarding();
 		stopSession();
 	}
 
@@ -575,6 +688,21 @@ bool p3I2pSam3::startForwarding()
 	peerState ps;
 	mPeerMgr->getOwnNetStatus(ps);
 
+	sockaddr_storage router;
+	sockaddr_storage_clear(router);
+	sockaddr_storage_ipv4_aton(router, routerAddress().c_str());
+	if (!sockaddr_storage_isLoopbackNet(router)) {
+		auto acceptor = std::make_shared<samAcceptor>();
+		const uint32_t ip = mSetting.session->ip;
+		const int port = mSetting.session->port;
+		const std::string id = mSetting.session->channel;
+		const uint16_t localPort = sockaddr_storage_port(ps.localaddr);
+
+		mAcceptor = acceptor;
+		RsThread::async([=]() { acceptLoop(acceptor, ip, port, id, localPort); });
+		return true;
+	}
+
 	RS_STACK_MUTEX(mLockSam3Access);
 
 	mSetting.session->silent = true;
@@ -624,7 +752,17 @@ void p3I2pSam3::stopSession()
 
 void p3I2pSam3::stopForwarding()
 {
-	// nothing to do here, forwarding is stop when closing the seassion
+	// a forward session is stopped when closing the session, only the acceptor needs to be stopped
+	if (!mAcceptor)
+		return;
+
+	{
+		RsStackMutex stack(mAcceptor->mtx);
+		mAcceptor->stopped = true;
+		if (mAcceptor->fd >= 0)
+			shutdown(mAcceptor->fd, SHUT_RDWR); // closed by acceptLoop()
+	}
+	mAcceptor.reset();
 }
 
 bool p3I2pSam3::generateKey(std::string &pub, std::string &priv)

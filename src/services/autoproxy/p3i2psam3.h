@@ -3,6 +3,7 @@
 
 #include <queue>
 #include <list>
+#include <memory>
 
 #include "services/autoproxy/rsautoproxymonitor.h"
 #include "pqi/p3cfgmgr.h"
@@ -32,6 +33,7 @@ class p3PeerMgr;
 
 class Sam3Session;
 class Sam3Connection;
+struct samAcceptor;
 
 typedef Sam3Session samSession;
 
@@ -102,6 +104,9 @@ private:
 
 	// used to keep track of connections, libsam3 does it internally but it can be unreliable since pointers are shared
 	std::list<Sam3Connection *> mValidConnections, mInvalidConnections;
+
+	// accepts incoming connections when the router is not on this machine
+	std::shared_ptr<samAcceptor> mAcceptor;
 
 	// mutex
 	RsMutex mLock;
